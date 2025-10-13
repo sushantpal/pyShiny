@@ -133,6 +133,14 @@ def _interpret_coverage(raw: pd.Series, needed: pd.Series, synthetic: pd.Series)
             coverage = raw / eligible.replace(0, pd.NA)
 
     if coverage is None:
+        # Treat data containing only {0, 1} values as proportions even if the
+        # dataset does not explicitly include intermediate fractions.
+        if not finite.empty:
+            unique_vals = finite.dropna().unique()
+            if set(unique_vals).issubset({0.0, 1.0}):
+                coverage = raw.clip(0, 1)
+
+    if coverage is None:
         coverage = synthetic
         eligible = needed / (1 - synthetic + EPS)
     else:
@@ -142,6 +150,16 @@ def _interpret_coverage(raw: pd.Series, needed: pd.Series, synthetic: pd.Series)
             eligible = needed / (1 - coverage_safe + EPS)
         else:
             eligible = eligible.fillna(needed / (1 - coverage + EPS))
+
+    if eligible is not None:
+        # Guard against inconsistent inputs where coverage is effectively 100%
+        # yet a non-zero "needed" count remains.  In such cases the coverage
+        # signal is usually more trustworthy, so we substitute the reported
+        # "needed" counts (or zero) for the derived eligible population to
+        # keep downstream calculations stable.
+        full_mask = coverage.notna() & (coverage >= 1 - 1e-6)
+        replacement = needed.fillna(0)
+        eligible = eligible.mask(full_mask & needed.notna(), replacement)
 
     eligible = eligible.fillna(0)
     return coverage, eligible
@@ -267,12 +285,25 @@ def compute_metrics(region_df: pd.DataFrame, vaccine: str) -> dict[str, any]:
         eligible_col = "Eligible_F" if sex == "F" else "Eligible_M"
 
         needed = group[needed_col]
+        coverage_vals = group[coverage_col]
+        eligible_vals = group[eligible_col].fillna(0)
+
+        if coverage_vals.notna().any():
+            derived = ((1 - coverage_vals.fillna(0).clip(0, 1)) * eligible_vals).sum()
+            needed_sum = float(needed.fillna(0).sum()) if needed.notna().any() else None
+            if needed_sum is None:
+                return float(derived)
+            # Prefer the smaller of the two sources so that contradictory
+            # inputs (e.g. zero coverage gap but positive "needed" counts)
+            # do not overstate the number of unvaccinated individuals.
+            return float(min(max(derived, 0.0), needed_sum))
+
         if needed.notna().any():
             return float(needed.fillna(0).sum())
 
         # Fallback – derive from coverage & eligible population if explicit
         # counts are not available.
-        return float(((1 - group[coverage_col].fillna(0)) * group[eligible_col].fillna(0)).sum())
+        return float(((1 - coverage_vals.fillna(0)) * eligible_vals).sum())
 
     # Coverage & unvaccinated @ age 15 (latest year)
     d15 = df_v[(df_v["Age"] == 15) & (df_v["Year"] == latest_year)]
@@ -470,10 +501,12 @@ def server(input, output, session):
         else:
             bar_color = "#E74C3C"
 
+        display_value = round(value * 100, 1)
+
         fig = go.Figure(
             go.Indicator(
                 mode="gauge",
-                value=value * 100,
+                value=display_value,
                 gauge={
                     "shape": "angular",
                     "axis": {
@@ -492,7 +525,7 @@ def server(input, output, session):
             height=220,
             annotations=[
                 dict(
-                    text=f"{value:.1%}",
+                    text=f"{display_value:.1f}%",
                     x=0.5,
                     y=1.2,
                     showarrow=False,
@@ -681,7 +714,7 @@ def server(input, output, session):
         return f"Unvaccinated cohorts turning 15 years, {start}–{end}"
 
 
-app = App(app_ui, server)
+app = App(app_ui, server, static_assets=Path(__file__).parent)
 
 
 # If run directly (e.g. via ``python app.py``) start a server on port 8090
