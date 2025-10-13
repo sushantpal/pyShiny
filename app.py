@@ -51,6 +51,21 @@ numeric_cols = ["Year", "Age", "Needed_to_vax_F", "Needed_to_vax_M"]
 for col in numeric_cols:
     df[col] = pd.to_numeric(df[col], errors="coerce")
 
+# Optional vaccination columns – if present we try to infer observed coverage
+if "HPV_Vaccination_Females" in df.columns:
+    df["HPV_Vaccination_Females"] = pd.to_numeric(
+        df["HPV_Vaccination_Females"], errors="coerce"
+    )
+else:
+    df["HPV_Vaccination_Females"] = pd.NA
+
+if "HPV_Vaccination_Males" in df.columns:
+    df["HPV_Vaccination_Males"] = pd.to_numeric(
+        df["HPV_Vaccination_Males"], errors="coerce"
+    )
+else:
+    df["HPV_Vaccination_Males"] = pd.NA
+
 YEAR_MIN = int(df["Year"].min())
 EPS = 1e-9
 
@@ -78,17 +93,65 @@ def coverage_rate(vaccine: str, state: str, phn: str, year: int, age: int, sex: 
     return max(0.6, min(0.97, coverage))
 
 
-df["Coverage_F"] = [
-    coverage_rate(row.Vaccination_Name, row.State, row.PHN, row.Year, row.Age, "F")
-    for row in df.itertuples(index=False)
-]
-df["Coverage_M"] = [
-    coverage_rate(row.Vaccination_Name, row.State, row.PHN, row.Year, row.Age, "M")
-    for row in df.itertuples(index=False)
-]
+def _interpret_coverage(raw: pd.Series, needed: pd.Series, synthetic: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """Infer coverage and eligible populations from raw vaccination inputs."""
 
-df["Eligible_F"] = df["Needed_to_vax_F"] / (1 - df["Coverage_F"] + EPS)
-df["Eligible_M"] = df["Needed_to_vax_M"] / (1 - df["Coverage_M"] + EPS)
+    raw = raw.copy()
+    finite = raw.dropna()
+
+    coverage: pd.Series | None = None
+    eligible: pd.Series | None = None
+
+    if not finite.empty:
+        # Case 1 – raw already in [0, 1] with informative fractions
+        if ((finite >= 0) & (finite <= 1)).all() and ((finite > 0) & (finite < 1)).any():
+            coverage = raw.clip(0, 1)
+
+        # Case 2 – percentages stored between 0 and 100
+        if coverage is None and (finite.max() <= 100) and (finite.max() > 1):
+            coverage = (raw / 100.0).clip(0, 1)
+
+        # Case 3 – raw contains counts of vaccinated individuals
+        if coverage is None and (finite > 100).any():
+            eligible = raw + needed
+            coverage = raw / eligible.replace(0, pd.NA)
+
+    if coverage is None:
+        coverage = synthetic
+        eligible = needed / (1 - synthetic + EPS)
+    else:
+        coverage = coverage.fillna(synthetic).clip(0, 1)
+        if eligible is None:
+            coverage_safe = coverage.clip(upper=1 - 1e-6)
+            eligible = needed / (1 - coverage_safe + EPS)
+        else:
+            eligible = eligible.fillna(needed / (1 - coverage + EPS))
+
+    eligible = eligible.fillna(0)
+    return coverage, eligible
+
+
+synthetic_cov_f = pd.Series(
+    [
+        coverage_rate(row.Vaccination_Name, row.State, row.PHN, row.Year, row.Age, "F")
+        for row in df.itertuples(index=False)
+    ],
+    index=df.index,
+)
+synthetic_cov_m = pd.Series(
+    [
+        coverage_rate(row.Vaccination_Name, row.State, row.PHN, row.Year, row.Age, "M")
+        for row in df.itertuples(index=False)
+    ],
+    index=df.index,
+)
+
+df["Coverage_F"], df["Eligible_F"] = _interpret_coverage(
+    df["HPV_Vaccination_Females"], df["Needed_to_vax_F"], synthetic_cov_f
+)
+df["Coverage_M"], df["Eligible_M"] = _interpret_coverage(
+    df["HPV_Vaccination_Males"], df["Needed_to_vax_M"], synthetic_cov_m
+)
 
 # Vaccination programmes available in the dataset
 vaccination_names = sorted(df["Vaccination_Name"].unique())
@@ -212,22 +275,9 @@ def compute_metrics(region_df: pd.DataFrame, vaccine: str) -> dict[str, any]:
 
     missing_age13 = dag.loc[dag["Age"] == 13, ["Females", "Males"]].isna().to_numpy().all()
     if missing_age13:
-        approx_rows = df_v[(df_v["Year"] == latest_year) & (df_v["Age"] == 14)].copy()
-        if not approx_rows.empty:
-            approx_rows["Coverage_F"] = [
-                coverage_rate(row.Vaccination_Name, row.State, row.PHN, row.Year, 13, "F")
-                for row in approx_rows.itertuples(index=False)
-            ]
-            approx_rows["Coverage_M"] = [
-                coverage_rate(row.Vaccination_Name, row.State, row.PHN, row.Year, 13, "M")
-                for row in approx_rows.itertuples(index=False)
-            ]
-            dag.loc[dag["Age"] == 13, "Females"] = weighted_mean(
-                approx_rows, "Coverage_F", "Eligible_F"
-            )
-            dag.loc[dag["Age"] == 13, "Males"] = weighted_mean(
-                approx_rows, "Coverage_M", "Eligible_M"
-            )
+        proxy = dag.loc[dag["Age"] == 14, ["Females", "Males"]]
+        if not proxy.empty:
+            dag.loc[dag["Age"] == 13, ["Females", "Males"]] = proxy.values
 
     # Coverage trend (age 15) across years
     ts_cov = (
