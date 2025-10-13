@@ -47,6 +47,22 @@ DATA_PATH = Path(__file__).parent / "vaccination_simulation.csv"
 df = pd.read_csv(DATA_PATH)
 df.columns = [c.strip() for c in df.columns]
 
+# Harmonise possible column names for "needed to vaccinate" counts.  Some
+# source files may provide "Needle_F"/"Needle_M" instead of the
+# ``Needed_to_vax`` convention used in the sample simulation file.
+column_aliases = {
+    "Needed_to_vax_F": ["Needle_F", "NeedleGirls", "Needle_Girls"],
+    "Needed_to_vax_M": ["Needle_M", "NeedleBoys", "Needle_Boys"],
+}
+for canonical, aliases in column_aliases.items():
+    if canonical not in df.columns:
+        for alt in aliases:
+            if alt in df.columns:
+                df[canonical] = df[alt]
+                break
+    if canonical not in df.columns:
+        df[canonical] = pd.NA
+
 numeric_cols = ["Year", "Age", "Needed_to_vax_F", "Needed_to_vax_M"]
 for col in numeric_cols:
     df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -245,12 +261,25 @@ def compute_metrics(region_df: pd.DataFrame, vaccine: str) -> dict[str, any]:
 
     latest_year = int(df_v["Year"].max())
 
+    def _unvaccinated(group: pd.DataFrame, sex: str) -> float:
+        needed_col = "Needed_to_vax_F" if sex == "F" else "Needed_to_vax_M"
+        coverage_col = "Coverage_F" if sex == "F" else "Coverage_M"
+        eligible_col = "Eligible_F" if sex == "F" else "Eligible_M"
+
+        needed = group[needed_col]
+        if needed.notna().any():
+            return float(needed.fillna(0).sum())
+
+        # Fallback – derive from coverage & eligible population if explicit
+        # counts are not available.
+        return float(((1 - group[coverage_col].fillna(0)) * group[eligible_col].fillna(0)).sum())
+
     # Coverage & unvaccinated @ age 15 (latest year)
     d15 = df_v[(df_v["Age"] == 15) & (df_v["Year"] == latest_year)]
     cov_g = weighted_mean(d15, "Coverage_F", "Eligible_F")
     cov_b = weighted_mean(d15, "Coverage_M", "Eligible_M")
-    unv_g = int(d15["Needed_to_vax_F"].sum())
-    unv_b = int(d15["Needed_to_vax_M"].sum())
+    unv_g = int(round(_unvaccinated(d15, "F")))
+    unv_b = int(round(_unvaccinated(d15, "M")))
 
     # Butterfly data (ages 13–26) @ latest year.  Weight by eligible population.
     dag_raw = df_v[(df_v["Year"] == latest_year) & (df_v["Age"].between(13, 26))]
@@ -294,15 +323,29 @@ def compute_metrics(region_df: pd.DataFrame, vaccine: str) -> dict[str, any]:
         .reset_index()
         .sort_values("Year")
     )
+    if not ts_cov.empty:
+        year_max = int(ts_cov["Year"].max())
+        ts_cov = ts_cov[(ts_cov["Year"] >= 2019) & (ts_cov["Year"] <= year_max)]
 
     # Unvaccinated trend (age 15) across years
+    def _yearly_unvacc(group: pd.DataFrame) -> pd.Series:
+        return pd.Series(
+            {
+                "Girls": _unvaccinated(group, "F"),
+                "Boys": _unvaccinated(group, "M"),
+            }
+        )
+
     ts_unv = (
         df_v[df_v["Age"] == 15]
         .groupby("Year")
-        .agg(Girls=("Needed_to_vax_F", "sum"), Boys=("Needed_to_vax_M", "sum"))
+        .apply(_yearly_unvacc)
         .reset_index()
         .sort_values("Year")
     )
+    if not ts_unv.empty:
+        year_max = int(ts_unv["Year"].max())
+        ts_unv = ts_unv[(ts_unv["Year"] >= 2019) & (ts_unv["Year"] <= year_max)]
 
     return {
         "latest_year": latest_year,
@@ -340,7 +383,7 @@ app_ui = ui.page_fluid(
             ui.column(
                 4,
                 ui.card(
-                    ui.h5("Girls — coverage at age 15"),
+                    ui.h5(ui.output_text("title_girls")),
                     output_widget("gauge_girls"),
                     class_="metric-card",
                 ),
@@ -348,7 +391,7 @@ app_ui = ui.page_fluid(
             ui.column(
                 4,
                 ui.card(
-                    ui.h5("Boys — coverage at age 15"),
+                    ui.h5(ui.output_text("title_boys")),
                     output_widget("gauge_boys"),
                     class_="metric-card",
                 ),
@@ -356,21 +399,20 @@ app_ui = ui.page_fluid(
             ui.column(
                 4,
                 ui.card(
-                    ui.h5("Number unvaccinated by age 15"),
+                    ui.h5(ui.output_text("title_unvacc")),
                     ui.div(
                         ui.div(
                             ui.h2(ui.output_text("unv_g"), class_="unvacc-number girls"),
                             ui.p("Girls", class_="unvacc-label"),
-                            class_="text-center",
+                            class_="unvacc-cell",
                         ),
                         ui.div(
                             ui.h2(ui.output_text("unv_b"), class_="unvacc-number boys"),
                             ui.p("Boys", class_="unvacc-label"),
-                            class_="text-center",
+                            class_="unvacc-cell",
                         ),
-                        class_="unvacc-flex",
+                        class_="unvacc-grid",
                     ),
-                    output_widget("unvacc_bar"),
                     class_="metric-card",
                 ),
             ),
@@ -380,7 +422,7 @@ app_ui = ui.page_fluid(
             ui.column(
                 6,
                 ui.card(
-                    ui.h5("Coverage by attained age (latest year)"),
+                    ui.h5(ui.output_text("title_pyramid")),
                     output_widget("pyramid"),
                     class_="metric-card",
                 ),
@@ -388,7 +430,7 @@ app_ui = ui.page_fluid(
             ui.column(
                 6,
                 ui.card(
-                    ui.h5("Coverage trend for cohorts turning 15"),
+                    ui.h5(ui.output_text("title_trend_cov")),
                     output_widget("trend_cov"),
                     class_="metric-card",
                 ),
@@ -399,7 +441,7 @@ app_ui = ui.page_fluid(
             ui.column(
                 12,
                 ui.card(
-                    ui.h5("Unvaccinated count trend — cohorts turning 15"),
+                    ui.h5(ui.output_text("title_trend_unv")),
                     output_widget("trend_unv"),
                     class_="metric-card",
                 ),
@@ -420,37 +462,44 @@ def server(input, output, session):
 
     # Gauges
     def gauge_figure(value: float, accent_color: str):
-        steps = [
-            {"range": [0, 0.8], "color": "#f9d6d2"},
-            {"range": [0.8, 0.9], "color": "#fbe5c2"},
-            {"range": [0.9, 1.0], "color": "#d9f2d9"},
-        ]
+        value = max(0.0, min(1.0, float(value)))
         if value >= 0.9:
             bar_color = "#4CAF50"
         elif value >= 0.8:
             bar_color = "#F39C12"
         else:
             bar_color = "#E74C3C"
+
         fig = go.Figure(
             go.Indicator(
-                mode="gauge+number",
-                value=value,
-                number={
-                    "valueformat": ".1%",
-                    "font": {"size": 28, "color": accent_color},
-                },
+                mode="gauge",
+                value=value * 100,
                 gauge={
+                    "shape": "angular",
                     "axis": {
-                        "range": [0, 1],
-                        "tickvals": [0, 0.25, 0.5, 0.75, 1],
-                        "ticktext": ["0%", "25%", "50%", "75%", "100%"],
+                        "range": [0, 100],
+                        "tickvals": [0, 20, 40, 60, 80, 100],
+                        "ticktext": ["0%", "20%", "40%", "60%", "80%", "100%"],
                     },
-                    "bar": {"color": bar_color},
-                    "steps": steps,
+                    "bar": {"color": bar_color, "thickness": 0.35},
+                    "bgcolor": "#f2f3f7",
+                    "steps": [{"range": [0, 100], "color": "#e6e9ef"}],
                 },
             )
         )
-        fig.update_layout(margin=dict(l=20, r=20, t=10, b=10), height=200)
+        fig.update_layout(
+            margin=dict(l=20, r=20, t=20, b=0),
+            height=220,
+            annotations=[
+                dict(
+                    text=f"{value:.1%}",
+                    x=0.5,
+                    y=1.2,
+                    showarrow=False,
+                    font=dict(size=30, color=accent_color, family="'Segoe UI', sans-serif"),
+                )
+            ],
+        )
         return fig
 
     @render_plotly
@@ -461,10 +510,26 @@ def server(input, output, session):
     def gauge_boys():
         return gauge_figure(metrics()["coverage"]["boys"], "#2E86C1")
 
+    def _title_with_year(base: str) -> str:
+        ly = metrics()["latest_year"]
+        return f"{base} ({ly})" if ly is not None else f"{base} (no data)"
+
+    @render.text
+    def title_girls():
+        return _title_with_year("Girls — coverage at age 15")
+
+    @render.text
+    def title_boys():
+        return _title_with_year("Boys — coverage at age 15")
+
     @render.text
     def latest_year():
         ly = metrics()["latest_year"]
         return f"Latest available year: {ly}" if ly is not None else "No data available"
+
+    @render.text
+    def title_unvacc():
+        return _title_with_year("Unvaccinated by age 15")
 
     # Unvaccinated numbers
     @render.text
@@ -474,25 +539,6 @@ def server(input, output, session):
     @render.text
     def unv_b():
         return f"{metrics()['unvacc']['boys']:,}"
-
-    @render_plotly
-    def unvacc_bar():
-        vals = [metrics()["unvacc"]["girls"], metrics()["unvacc"]["boys"]]
-        fig = go.Figure(go.Bar(
-            x=vals,
-            y=["Girls", "Boys"],
-            orientation="h",
-            marker_color=["#7E57C2", "#2E86C1"],
-            text=[f"{v:,}" for v in vals],
-            textposition="outside",
-        ))
-        fig.update_layout(
-            xaxis_visible=False,
-            yaxis_visible=False,
-            height=120,
-            margin=dict(l=20, r=20, t=10, b=10),
-        )
-        return fig
 
     # Butterfly chart
     @render_plotly
@@ -547,6 +593,10 @@ def server(input, output, session):
         )
         return fig
 
+    @render.text
+    def title_pyramid():
+        return _title_with_year("Coverage by attained age — females vs males")
+
     # Coverage trend chart
     @render_plotly
     def trend_cov():
@@ -580,6 +630,15 @@ def server(input, output, session):
         )
         return fig
 
+    @render.text
+    def title_trend_cov():
+        ts = metrics()["trend_cov"]
+        if ts.empty:
+            return "Vaccination coverage for cohorts turning 15 years"
+        start = int(ts["Year"].min())
+        end = int(ts["Year"].max())
+        return f"Vaccination coverage for cohorts turning 15 years, {start}–{end}"
+
     # Unvaccinated count trend chart
     @render_plotly
     def trend_unv():
@@ -612,6 +671,15 @@ def server(input, output, session):
         )
         return fig
 
+    @render.text
+    def title_trend_unv():
+        ts = metrics()["trend_unv"]
+        if ts.empty:
+            return "Unvaccinated count trend — cohorts turning 15"
+        start = int(ts["Year"].min())
+        end = int(ts["Year"].max())
+        return f"Unvaccinated cohorts turning 15 years, {start}–{end}"
+
 
 app = App(app_ui, server)
 
@@ -620,3 +688,4 @@ app = App(app_ui, server)
 if __name__ == "__main__":
     from shiny import run_app
     run_app(app, host="127.0.0.1", port=8090, launch_browser=True)
+
