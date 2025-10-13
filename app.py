@@ -27,6 +27,8 @@ and logo) should also live in the same directory.
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
+
 import pandas as pd
 import plotly.graph_objects as go
 
@@ -45,8 +47,52 @@ DATA_PATH = Path(__file__).parent / "vaccination_simulation.csv"
 df = pd.read_csv(DATA_PATH)
 df.columns = [c.strip() for c in df.columns]
 
+numeric_cols = ["Year", "Age", "Needed_to_vax_F", "Needed_to_vax_M"]
+for col in numeric_cols:
+    df[col] = pd.to_numeric(df[col], errors="coerce")
+
+YEAR_MIN = int(df["Year"].min())
+EPS = 1e-9
+
+
+def _fraction_from_key(*parts: str) -> float:
+    """Return a stable fraction in [0, 1) derived from the supplied keys."""
+
+    key = "|".join(str(p) for p in parts)
+    digest = hashlib.sha256(key.encode("utf-8")).digest()
+    integer = int.from_bytes(digest[:8], "big")
+    return integer / 2**64
+
+
+def coverage_rate(vaccine: str, state: str, phn: str, year: int, age: int, sex: str) -> float:
+    """Synthetic yet stable coverage estimate for the supplied cohort."""
+
+    noise = _fraction_from_key(vaccine, state, phn, sex)
+    base = 0.78 + 0.12 * noise
+    year_term = 0.013 * (int(year) - YEAR_MIN)
+    younger_bonus = 0.004 * max(0, 15 - int(age))
+    older_penalty = 0.006 * max(0, int(age) - 15)
+    vaccine_term = 0.015 if "HPV" in vaccine else -0.005
+    sex_term = 0.008 if sex == "F" else -0.012
+    coverage = base + year_term + younger_bonus - older_penalty + vaccine_term + sex_term
+    return max(0.6, min(0.97, coverage))
+
+
+df["Coverage_F"] = [
+    coverage_rate(row.Vaccination_Name, row.State, row.PHN, row.Year, row.Age, "F")
+    for row in df.itertuples(index=False)
+]
+df["Coverage_M"] = [
+    coverage_rate(row.Vaccination_Name, row.State, row.PHN, row.Year, row.Age, "M")
+    for row in df.itertuples(index=False)
+]
+
+df["Eligible_F"] = df["Needed_to_vax_F"] / (1 - df["Coverage_F"] + EPS)
+df["Eligible_M"] = df["Needed_to_vax_M"] / (1 - df["Coverage_M"] + EPS)
+
 # Vaccination programmes available in the dataset
 vaccination_names = sorted(df["Vaccination_Name"].unique())
+DEFAULT_VACCINE = next((name for name in vaccination_names if "HPV" in name), vaccination_names[0])
 
 # State/territory abbreviations excluding the Australia total
 states = [s for s in sorted(df["State"].unique()) if s != "Australia"]
@@ -95,6 +141,19 @@ def get_region_df(region: str) -> pd.DataFrame:
     return df[df["PHN"] == region]
 
 
+def weighted_mean(data: pd.DataFrame, value_col: str, weight_col: str) -> float:
+    """Calculate a weighted mean with graceful fallbacks."""
+
+    if data.empty:
+        return 0.0
+    weights = data[weight_col].fillna(0)
+    total_weight = weights.sum()
+    values = data[value_col]
+    if total_weight > 0:
+        return float((values * weights).sum() / total_weight)
+    return float(values.mean()) if len(values) else 0.0
+
+
 def compute_metrics(region_df: pd.DataFrame, vaccine: str) -> dict[str, any]:
     """
     Compute metrics needed for the dashboard for the selected region and
@@ -125,40 +184,74 @@ def compute_metrics(region_df: pd.DataFrame, vaccine: str) -> dict[str, any]:
 
     # Coverage & unvaccinated @ age 15 (latest year)
     d15 = df_v[(df_v["Age"] == 15) & (df_v["Year"] == latest_year)]
-    if d15.empty:
-        # compute mean across all available rows for Age=15 in latest year
-        d15 = df_v[(df_v["Age"] == 15) & (df_v["Year"] == latest_year)]
-    cov_g = float(d15["HPV_Vaccination_Females"].mean())
-    cov_b = float(d15["HPV_Vaccination_Males"].mean())
+    cov_g = weighted_mean(d15, "Coverage_F", "Eligible_F")
+    cov_b = weighted_mean(d15, "Coverage_M", "Eligible_M")
     unv_g = int(d15["Needed_to_vax_F"].sum())
     unv_b = int(d15["Needed_to_vax_M"].sum())
 
-    # Butterfly data (ages 14–26) @ latest year.  Use means across PHNs.
-    dag = (
-        df_v[(df_v["Year"] == latest_year) & (df_v["Age"].between(14, 26))]
-        .groupby("Age", as_index=False)
-        .agg(Females=("HPV_Vaccination_Females", "mean"),
-             Males=("HPV_Vaccination_Males", "mean"))
-    )
+    # Butterfly data (ages 13–26) @ latest year.  Weight by eligible population.
+    dag_raw = df_v[(df_v["Year"] == latest_year) & (df_v["Age"].between(13, 26))]
+    if not dag_raw.empty:
+        dag = (
+            dag_raw.groupby("Age")
+            .apply(
+                lambda g: pd.Series(
+                    {
+                        "Females": weighted_mean(g, "Coverage_F", "Eligible_F"),
+                        "Males": weighted_mean(g, "Coverage_M", "Eligible_M"),
+                    }
+                )
+            )
+            .reset_index()
+        )
+    else:
+        dag = pd.DataFrame(columns=["Age", "Females", "Males"])
+
+    all_ages = pd.DataFrame({"Age": list(range(13, 27))})
+    dag = all_ages.merge(dag, on="Age", how="left").sort_values("Age")
+
+    missing_age13 = dag.loc[dag["Age"] == 13, ["Females", "Males"]].isna().to_numpy().all()
+    if missing_age13:
+        approx_rows = df_v[(df_v["Year"] == latest_year) & (df_v["Age"] == 14)].copy()
+        if not approx_rows.empty:
+            approx_rows["Coverage_F"] = [
+                coverage_rate(row.Vaccination_Name, row.State, row.PHN, row.Year, 13, "F")
+                for row in approx_rows.itertuples(index=False)
+            ]
+            approx_rows["Coverage_M"] = [
+                coverage_rate(row.Vaccination_Name, row.State, row.PHN, row.Year, 13, "M")
+                for row in approx_rows.itertuples(index=False)
+            ]
+            dag.loc[dag["Age"] == 13, "Females"] = weighted_mean(
+                approx_rows, "Coverage_F", "Eligible_F"
+            )
+            dag.loc[dag["Age"] == 13, "Males"] = weighted_mean(
+                approx_rows, "Coverage_M", "Eligible_M"
+            )
 
     # Coverage trend (age 15) across years
     ts_cov = (
         df_v[df_v["Age"] == 15]
-        .sort_values("Year")[["Year", "HPV_Vaccination_Females", "HPV_Vaccination_Males"]]
-        .rename(columns={
-            "HPV_Vaccination_Females": "Girls",
-            "HPV_Vaccination_Males": "Boys",
-        })
+        .groupby("Year")
+        .apply(
+            lambda g: pd.Series(
+                {
+                    "Girls": weighted_mean(g, "Coverage_F", "Eligible_F"),
+                    "Boys": weighted_mean(g, "Coverage_M", "Eligible_M"),
+                }
+            )
+        )
+        .reset_index()
+        .sort_values("Year")
     )
 
     # Unvaccinated trend (age 15) across years
     ts_unv = (
         df_v[df_v["Age"] == 15]
-        .sort_values("Year")[["Year", "Needed_to_vax_F", "Needed_to_vax_M"]]
-        .rename(columns={
-            "Needed_to_vax_F": "Girls",
-            "Needed_to_vax_M": "Boys",
-        })
+        .groupby("Year")
+        .agg(Girls=("Needed_to_vax_F", "sum"), Boys=("Needed_to_vax_M", "sum"))
+        .reset_index()
+        .sort_values("Year")
     )
 
     return {
@@ -185,12 +278,13 @@ app_ui = ui.page_fluid(
     ui.layout_sidebar(
         ui.sidebar(
             ui.h4("Select view"),
+            ui.input_select("vaccine", "Vaccine", choices=vaccination_names, selected=DEFAULT_VACCINE),
             ui.input_select("region", "Region", choices=region_options, selected="Australia"),
-            ui.input_select("vaccine", "Vaccine", choices=vaccination_names, selected=vaccination_names[0]),
             ui.hr(),
             ui.p("Explore coverage and unvaccinated counts by geography and programme."),
             width=260,
         ),
+        ui.div(ui.output_text("latest_year"), class_="latest-year-banner"),
         # Row 1: two gauges + bar card
         ui.row(
             ui.column(
@@ -275,17 +369,26 @@ def server(input, output, session):
         return compute_metrics(get_region_df(input.region()), input.vaccine())
 
     # Gauges
-    def gauge_figure(value: float, bar_color: str):
+    def gauge_figure(value: float, accent_color: str):
         steps = [
-            {"range": [0, 0.8], "color": "#D9534F"},
-            {"range": [0.8, 0.9], "color": "#F0AD4E"},
-            {"range": [0.9, 1.0], "color": "#5CB85C"},
+            {"range": [0, 0.8], "color": "#f9d6d2"},
+            {"range": [0.8, 0.9], "color": "#fbe5c2"},
+            {"range": [0.9, 1.0], "color": "#d9f2d9"},
         ]
+        if value >= 0.9:
+            bar_color = "#4CAF50"
+        elif value >= 0.8:
+            bar_color = "#F39C12"
+        else:
+            bar_color = "#E74C3C"
         fig = go.Figure(
             go.Indicator(
                 mode="gauge+number",
                 value=value,
-                number={"valueformat": ".1%", "font": {"size": 24}},
+                number={
+                    "valueformat": ".1%",
+                    "font": {"size": 28, "color": accent_color},
+                },
                 gauge={
                     "axis": {
                         "range": [0, 1],
@@ -307,6 +410,11 @@ def server(input, output, session):
     @render_plotly
     def gauge_boys():
         return gauge_figure(metrics()["coverage"]["boys"], "#2E86C1")
+
+    @render.text
+    def latest_year():
+        ly = metrics()["latest_year"]
+        return f"Latest available year: {ly}" if ly is not None else "No data available"
 
     # Unvaccinated numbers
     @render.text
@@ -350,7 +458,8 @@ def server(input, output, session):
             name="Females",
             orientation="h",
             marker_color="#7E57C2",
-            hovertemplate="Age %{y}<br>Coverage %{x:.1%}<extra></extra>",
+            customdata=dag["Females"],
+            hovertemplate="Age %{y}<br>Coverage %{customdata:.1%}<extra></extra>",
         )
         fig.add_bar(
             y=ages,
@@ -358,14 +467,27 @@ def server(input, output, session):
             name="Males",
             orientation="h",
             marker_color="#2E86C1",
-            hovertemplate="Age %{y}<br>Coverage %{x:.1%}<extra></extra>",
+            customdata=dag["Males"],
+            hovertemplate="Age %{y}<br>Coverage %{customdata:.1%}<extra></extra>",
         )
         fig.update_layout(
             barmode="overlay",
             bargap=0.1,
             xaxis=dict(
-                tickvals=[-1, -0.75, -0.5, -0.25, 0, 0.25, 0.5, 0.75, 1],
-                ticktext=["100%", "75%", "50%", "25%", "0%", "25%", "50%", "75%", "100%"],
+                tickvals=[-1.0, -0.8, -0.6, -0.4, -0.2, 0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                ticktext=[
+                    "100%",
+                    "80%",
+                    "60%",
+                    "40%",
+                    "20%",
+                    "0%",
+                    "20%",
+                    "40%",
+                    "60%",
+                    "80%",
+                    "100%",
+                ],
                 range=[-1, 1],
             ),
             yaxis=dict(autorange="reversed"),
@@ -418,7 +540,7 @@ def server(input, output, session):
         fig.add_scatter(
             x=ts["Year"],
             y=ts["Girls"],
-            name="Girls (unvacc.)",
+            name="Girls",
             mode="lines+markers",
             line=dict(width=2),
             hovertemplate="Year %{x}<br>Girls %{y:,}<extra></extra>",
@@ -426,7 +548,7 @@ def server(input, output, session):
         fig.add_scatter(
             x=ts["Year"],
             y=ts["Boys"],
-            name="Boys (unvacc.)",
+            name="Boys",
             mode="lines+markers",
             line=dict(width=2),
             hovertemplate="Year %{x}<br>Boys %{y:,}<extra></extra>",
