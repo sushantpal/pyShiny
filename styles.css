@@ -1,0 +1,90 @@
+/* ----------------------------------------------------------------------
+   Custom styles for the vaccination dashboard
+
+   The colour palette is inspired by the “INCLUDE” theme described in the
+   brief but adapted for better contrast on screen.  Shades of blue and
+   purple distinguish male and female metrics, while neutrals unify the
+   background.  Cards are given subtle shadows and rounded corners to
+   convey a modern material design.
+------------------------------------------------------------------------ */
+
+/* Overall layout */
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  background-color: #f5f7fa;
+  color: #333;
+  margin: 0;
+  padding: 0;
+}
+
+/* Header bar */
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: #006dae;
+  color: #ffffff;
+  padding: 12px 20px;
+  border-radius: 6px;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
+  margin-bottom: 20px;
+}
+.header-title {
+  font-size: 1.5rem;
+  font-weight: 600;
+  margin: 0;
+}
+
+/* Sidebar styling */
+.sidebar-body {
+  background: #ffffff;
+  border-radius: 6px;
+  padding: 16px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.05);
+  margin-top: 10px;
+}
+.sidebar-body h4 {
+  margin-top: 0;
+  margin-bottom: 12px;
+  color: #0b3d91;
+}
+
+/* Main content area */
+.main-body {
+  padding-left: 10px;
+  padding-right: 10px;
+}
+
+/* Card styling */
+.metric-card {
+  background: #ffffff;
+  border-radius: 8px;
+  padding: 16px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
+  margin-bottom: 20px;
+}
+.metric-card h5 {
+  margin-top: 0;
+  margin-bottom: 12px;
+  font-weight: 600;
+  color: #0b3d91;
+}
+
+/* Unvaccinated counts */
+.unvacc-number {
+  font-size: 2rem;
+  font-weight: 600;
+  margin: 0;
+}
+.unvacc-number.girls {
+  color: #a569bd;
+}
+.unvacc-number.boys {
+  color: #3498db;
+}
+.unvacc-label {
+  margin-top: -4px;
+  font-weight: 500;
+  color: #666666;
+}
