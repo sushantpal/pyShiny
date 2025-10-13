@@ -56,6 +56,13 @@ body {
   padding-right: 10px;
 }
 
+.latest-year-banner {
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: #0b3d91;
+  margin-bottom: 16px;
+}
+
 /* Card styling */
 .metric-card {
   background: #ffffff;
