@@ -78,20 +78,26 @@ body {
   color: #0b3d91;
 }
 
-/* Unvaccinated counts */
-.unvacc-number {
+/* Vaccinated counts */
+.vacc-number {
   font-size: 2rem;
   font-weight: 600;
   margin: 0;
 }
-.unvacc-number.girls {
+.vacc-number.girls {
   color: #a569bd;
 }
-.unvacc-number.boys {
+.vacc-number.boys {
   color: #3498db;
 }
-.unvacc-label {
+.vacc-label {
   margin-top: -4px;
   font-weight: 500;
   color: #666666;
+}
+
+.vacc-flex {
+  display: flex;
+  gap: 16px;
+  justify-content: space-around;
 }
